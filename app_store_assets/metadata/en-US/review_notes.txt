@@ -1,0 +1,10 @@
+Act It Out is a two-player party game played on one iPhone. It has no account, no sign-in, no network access, no in-app purchases and no ads.
+
+To try it:
+1. Open the app. On the Play tab, optionally type two names and pick decks.
+2. Tap Start the show. Tap the yellow button to see the first card.
+3. Tap Read the next one to reveal more stage directions, then Got it or Missed.
+4. Repeat until the game ends to see the winner screen.
+5. Back on the Play tab, choose Lightning round and tap Start the lightning round for the timed mode.
+
+Names, settings and the list of played cards are stored on the device only (UserDefaults). The app uses no encryption beyond what iOS provides and declares ITSAppUsesNonExemptEncryption = false.

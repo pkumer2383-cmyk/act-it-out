@@ -1,0 +1,210 @@
+name: Act It Out iOS build (TestFlight and App Store)
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload_to_testflight:
+        description: Upload the built IPA to TestFlight
+        required: false
+        type: boolean
+        default: false
+      testflight_group_names:
+        description: Optional comma-separated TestFlight beta group names to attach after processing. Defaults to internal groups.
+        required: false
+        type: string
+        default: ""
+      use_xcode_27:
+        description: Build on the xcode-27 runner (iOS 27 SDK, required for uploads from April 2027). Untick to fall back to macos-26 (Xcode 26).
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: act-it-out-ios-testflight-main
+  cancel-in-progress: false
+
+jobs:
+  build-ios:
+    runs-on: ${{ inputs.use_xcode_27 && 'xcode-27' || 'macos-26' }}
+    timeout-minutes: 75
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.44.6
+          cache: true
+
+      - name: Verify release ref and CI gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/main"
+          success_count="$(gh run list \
+            --repo "$GITHUB_REPOSITORY" \
+            --workflow "Act It Out CI" \
+            --commit "$GITHUB_SHA" \
+            --json conclusion,event,headBranch \
+            --jq '[.[] | select(.conclusion == "success" and .event == "push" and .headBranch == "main")] | length')"
+          if [ "$success_count" -lt 1 ]; then
+            echo "No successful Act It Out CI run exists for $GITHUB_SHA on main."
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Install Apple signing assets
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          IOS_DISTRIBUTION_P12_BASE64: ${{ secrets.IOS_DISTRIBUTION_P12_BASE64 }}
+          IOS_DISTRIBUTION_P12_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_P12_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+
+          for name in APPLE_TEAM_ID IOS_DISTRIBUTION_P12_BASE64 IOS_DISTRIBUTION_P12_PASSWORD IOS_PROVISIONING_PROFILE_BASE64; do
+            if [ -z "${!name:-}" ]; then
+              echo "Missing $name secret."
+              exit 1
+            fi
+          done
+
+          decode_base64_secret() {
+            printf '%s' "$1" |
+              sed '/^-----/d' |
+              tr -d '[:space:]' |
+              base64 -D > "$2"
+          }
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/act-it-out-signing.keychain-db"
+          KEYCHAIN_PASSWORD="act-it-out-signing"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security default-keychain -s "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+
+          decode_base64_secret "$IOS_DISTRIBUTION_P12_BASE64" "$RUNNER_TEMP/act-it-out-distribution.p12"
+          security import "$RUNNER_TEMP/act-it-out-distribution.p12" -k "$KEYCHAIN_PATH" -P "$IOS_DISTRIBUTION_P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          decode_base64_secret "$IOS_PROVISIONING_PROFILE_BASE64" "$RUNNER_TEMP/act-it-out.mobileprovision"
+          security cms -D -i "$RUNNER_TEMP/act-it-out.mobileprovision" > "$RUNNER_TEMP/act-it-out-profile.plist"
+          PROFILE_UUID="$(/usr/libexec/PlistBuddy -c 'Print UUID' "$RUNNER_TEMP/act-it-out-profile.plist")"
+          PROFILE_NAME="$(/usr/libexec/PlistBuddy -c 'Print Name' "$RUNNER_TEMP/act-it-out-profile.plist")"
+          cp "$RUNNER_TEMP/act-it-out.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>compileBitcode</key>
+            <false/>
+            <key>destination</key>
+            <string>export</string>
+            <key>method</key>
+            <string>app-store</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>app.forge.actitout</key>
+              <string>$PROFILE_NAME</string>
+            </dict>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>stripSwiftSymbols</key>
+            <true/>
+            <key>teamID</key>
+            <string>$APPLE_TEAM_ID</string>
+            <key>thinning</key>
+            <string>&lt;none&gt;</string>
+          </dict>
+          </plist>
+          EOF
+
+      - name: Build IPA
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+
+          # The marketing version comes from pubspec.yaml (1.0.0 for the first
+          # release); the build number is the workflow run number, so every
+          # upload is unique.
+          flutter build ipa \
+            --release \
+            --export-options-plist="$RUNNER_TEMP/ExportOptions.plist" \
+            --build-number "${GITHUB_RUN_NUMBER}"
+
+      - name: Retain signed IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: act-it-out-ios-${{ github.run_number }}
+          path: build/ios/ipa/*.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload to TestFlight
+        if: ${{ inputs.upload_to_testflight }}
+        env:
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+
+          for name in APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_ISSUER_ID APP_STORE_CONNECT_API_KEY_BASE64; do
+            if [ -z "${!name:-}" ]; then
+              echo "Missing $name secret."
+              exit 1
+            fi
+          done
+
+          mkdir -p "$HOME/private_keys"
+          printf '%s' "$APP_STORE_CONNECT_API_KEY_BASE64" |
+            sed '/^-----/d' |
+            tr -d '[:space:]' |
+            base64 -D > "$HOME/private_keys/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8"
+          xcrun altool --upload-app --type ios --file build/ios/ipa/*.ipa --apiKey "$APP_STORE_CONNECT_API_KEY_ID" --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID"
+
+      - name: Finalize TestFlight build
+        if: ${{ inputs.upload_to_testflight }}
+        env:
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+          APP_BUNDLE_ID: app.forge.actitout
+          BUILD_NUMBER: ${{ github.run_number }}
+          TESTFLIGHT_GROUP_NAMES: ${{ inputs.testflight_group_names }}
+          WAIT_FOR_PROCESSING_MINUTES: "45"
+        run: |
+          set -euo pipefail
+
+          python3 -m venv "$RUNNER_TEMP/asc-finalizer-venv"
+          source "$RUNNER_TEMP/asc-finalizer-venv/bin/activate"
+          python -m pip install --upgrade pip
+          python -m pip install PyJWT cryptography
+          python .github/scripts/app_store_connect_release.py
+
+      - name: Clean temporary signing material
+        if: ${{ always() }}
+        run: |
+          set +e
+          security delete-keychain "$RUNNER_TEMP/act-it-out-signing.keychain-db"
+          rm -f "$RUNNER_TEMP/act-it-out-distribution.p12" \
+            "$RUNNER_TEMP/act-it-out.mobileprovision" \
+            "$RUNNER_TEMP/act-it-out-profile.plist" \
+            "$RUNNER_TEMP/ExportOptions.plist"
+          rm -f "$HOME/private_keys/AuthKey_"*.p8
